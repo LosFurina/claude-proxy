@@ -1,0 +1,20 @@
+#!/bin/bash
+# Claude Code Proxy Sandbox
+# 自动检测 OS，macOS 走 Docker，Linux 走 network namespace
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+case "$(uname -s)" in
+    Darwin)
+        echo "Platform: macOS (Docker)"
+        exec bash "${DIR}/macos/run.sh" "$@"
+        ;;
+    Linux)
+        echo "Platform: Linux (network namespace)"
+        exec bash "${DIR}/linux/claude-proxy" "$@"
+        ;;
+    *)
+        echo "不支持的平台: $(uname -s)" >&2
+        exit 1
+        ;;
+esac

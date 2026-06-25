@@ -1,0 +1,157 @@
+#!/bin/bash
+# ============================================================
+# Claude Code Proxy Sandbox — Linux 版
+# 用 network namespace + veth pair 实现网络隔离，
+# 文件系统、配置、工具链全部复用宿主机，零 Docker 依赖。
+#
+# 用法:
+#   ./claude-proxy             进入沙箱 bash
+#   ./claude-proxy claude      直接启动 Claude
+#   ./claude-proxy setup       创建/重建网络隔离环境
+#   ./claude-proxy teardown    清理网络隔离环境
+# ============================================================
+set -e
+
+NS="claude-proxy"
+VETH_HOST="veth-cp-h"
+VETH_NS="veth-cp-n"
+IP_HOST="10.213.0.1"
+IP_NS="10.213.0.2"
+NETMASK="24"
+
+PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
+PROXY_PORT="${PROXY_PORT:-7897}"
+
+require_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo "需要 root 权限创建 network namespace"
+        echo "重新以 sudo 执行..."
+        exec sudo "$0" "$@"
+    fi
+}
+
+# ============================================================
+# setup — 创建隔离网络环境
+# ============================================================
+do_setup() {
+    require_root "$@"
+
+    # 清理旧环境
+    do_teardown 2>/dev/null
+
+    echo "[setup] 创建 network namespace: ${NS}"
+    ip netns add "${NS}"
+
+    echo "[setup] 创建 veth pair: ${VETH_HOST} ↔ ${VETH_NS}"
+    ip link add "${VETH_HOST}" type veth peer name "${VETH_NS}"
+
+    echo "[setup] veth → namespace"
+    ip link set "${VETH_NS}" netns "${NS}"
+
+    echo "[setup] 配置 host 端 (${IP_HOST}/${NETMASK})"
+    ip addr add "${IP_HOST}/${NETMASK}" dev "${VETH_HOST}"
+    ip link set "${VETH_HOST}" up
+
+    echo "[setup] 配置 ns 端 (${IP_NS}/${NETMASK})"
+    ip netns exec "${NS}" ip addr add "${IP_NS}/${NETMASK}" dev "${VETH_NS}"
+    ip netns exec "${NS}" ip link set "${VETH_NS}" up
+    ip netns exec "${NS}" ip link set lo up
+    ip netns exec "${NS}" ip route add default via "${IP_HOST}"
+
+    echo "[setup] 宿主机 NAT（让 namespace 能访问宿主机端口）"
+    # 允许转发
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+    # NAT：namespace 出来的流量伪装成宿主机
+    iptables -t nat -C POSTROUTING -s "${IP_NS}/${NETMASK}" -j MASQUERADE 2>/dev/null || \
+        iptables -t nat -A POSTROUTING -s "${IP_NS}/${NETMASK}" -j MASQUERADE
+    # 允许转发 veth
+    iptables -C FORWARD -i "${VETH_HOST}" -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -i "${VETH_HOST}" -j ACCEPT
+    iptables -C FORWARD -o "${VETH_HOST}" -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -o "${VETH_HOST}" -j ACCEPT
+
+    # 关键：让 namespace 能访问宿主机的 127.0.0.1:7897
+    # DNAT: 目标为宿主机 veth IP 且端口 7897 → 重定向到 127.0.0.1:7897
+    iptables -t nat -C PREROUTING -i "${VETH_HOST}" -p tcp --dport "${PROXY_PORT}" -j DNAT --to-destination "127.0.0.1:${PROXY_PORT}" 2>/dev/null || \
+        iptables -t nat -A PREROUTING -i "${VETH_HOST}" -p tcp --dport "${PROXY_PORT}" -j DNAT --to-destination "127.0.0.1:${PROXY_PORT}"
+
+    # namespace 内 iptables 白名单
+    echo "[setup] namespace 内防火墙规则"
+    ip netns exec "${NS}" bash -c "
+        iptables -P OUTPUT DROP
+        iptables -A OUTPUT -o lo -j ACCEPT
+        iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -A OUTPUT -d ${IP_HOST} -p tcp --dport ${PROXY_PORT} -j ACCEPT
+    "
+
+    echo "[setup] ✅ 完成"
+}
+
+# ============================================================
+# teardown — 清理
+# ============================================================
+do_teardown() {
+    require_root "$@"
+
+    echo "[teardown] 清理 iptables..."
+    iptables -t nat -D PREROUTING -i "${VETH_HOST}" -p tcp --dport "${PROXY_PORT}" -j DNAT --to-destination "127.0.0.1:${PROXY_PORT}" 2>/dev/null || true
+    iptables -t nat -D POSTROUTING -s "${IP_NS}/${NETMASK}" -j MASQUERADE 2>/dev/null || true
+    iptables -D FORWARD -i "${VETH_HOST}" -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -o "${VETH_HOST}" -j ACCEPT 2>/dev/null || true
+
+    echo "[teardown] 删除 veth..."
+    ip link delete "${VETH_HOST}" 2>/dev/null || true
+
+    echo "[teardown] 删除 namespace..."
+    ip netns delete "${NS}" 2>/dev/null || true
+
+    echo "[teardown] ✅ 完成"
+}
+
+# ============================================================
+# enter — 进入沙箱
+# ============================================================
+do_enter() {
+    require_root "$@"
+
+    # 检查 namespace 是否存在
+    if ! ip netns list | grep -qw "${NS}"; then
+        echo "[!] namespace '${NS}' 不存在，先运行 setup"
+        echo "    $0 setup"
+        exit 1
+    fi
+
+    # 代理指向宿主机 veth IP
+    export http_proxy="http://${IP_HOST}:${PROXY_PORT}"
+    export https_proxy="http://${IP_HOST}:${PROXY_PORT}"
+    export HTTP_PROXY="http://${IP_HOST}:${PROXY_PORT}"
+    export HTTPS_PROXY="http://${IP_HOST}:${PROXY_PORT}"
+
+    local cmd="${*:-bash}"
+    echo "[enter] 进入沙箱，出口 IP: $(ip netns exec "${NS}" curl -s --max-time 5 http://ip.sb 2>/dev/null || echo '检查失败')"
+    echo "[enter] 执行: ${cmd}"
+    echo ""
+
+    # 用 sudo -u 保留原用户身份运行命令（文件权限、home 目录等）
+    ip netns exec "${NS}" sudo -u "#${SUDO_UID:-$(id -u)}" \
+        http_proxy="${http_proxy}" \
+        https_proxy="${https_proxy}" \
+        HTTP_PROXY="${HTTP_PROXY}" \
+        HTTPS_PROXY="${HTTPS_PROXY}" \
+        ${cmd}
+}
+
+# ============================================================
+# main
+# ============================================================
+case "${1:-enter}" in
+    setup)
+        shift; do_setup "$@"
+        ;;
+    teardown|clean)
+        shift; do_teardown "$@"
+        ;;
+    *)
+        do_enter "$@"
+        ;;
+esac

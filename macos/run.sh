@@ -46,8 +46,43 @@ WORKDIR="${CLAUDE_WORKDIR:-$PWD}"
 # case ... esac — 命令分发
 # ----------------------------------------------------------
 # $1 是第一个参数（如 ./run.sh build → $1="build"）
-# ${1:-start} = 没传参数时默认值 "start"
-case "${1:-start}" in
+case "${1:-}" in
+    # ========================================================
+    # -h / --help / help — 帮助
+    # ========================================================
+    -h|--help|help)
+        cat << 'EOF'
+用法: ./run.sh [命令]
+
+macOS 版 Claude Code 代理沙箱 — Docker 容器管理。
+
+命令:
+  （无参数）         创建并进入容器（容器用 sleep infinity 后台保活）
+  build             构建 Docker 镜像
+  stop              停止容器（保留，可重启）
+  rm                删除容器（彻底清理）
+
+选项:
+  -h, --help         显示此帮助信息
+
+容器管理:
+  ./run.sh                       # 第一次：创建容器 + 进入 bash
+                                  # 后续：直接进入已存活的容器
+  ./run.sh stop                  # 停止容器
+  ./run.sh rm                    # 删除容器，下次进会重新创建
+  ./run.sh build                 # 重新构建镜像（改了 Dockerfile 后）
+
+容器内:
+  exit / Ctrl+D    退出 exec 会话（容器继续运行，下次 ./run.sh 进入）
+  tmux             启动 tmux 会话管理（Ctrl+B D 分离）
+  claude           启动 Claude Code
+
+环境变量:
+  CLAUDE_WORKDIR    挂载到容器 /workspace 的目录（默认 $PWD）
+EOF
+        exit 0
+        ;;
+
     # ========================================================
     # build — 构建 Docker 镜像
     # ========================================================

@@ -341,8 +341,47 @@ do_enter() {
 # ============================================================
 # main — 命令分发
 # ============================================================
-# ${1:-enter} = 没传参数时默认 "enter"
-case "${1:-enter}" in
+case "${1:-}" in
+    # ========================================================
+    # -h / --help / help — 帮助
+    # ========================================================
+    -h|--help|help)
+        cat << 'EOF'
+用法: ./claude-proxy [命令]
+
+Linux 版 Claude Code 代理沙箱 — network namespace + veth pair 方案，零 Docker。
+
+命令:
+  （无参数）         进入沙箱交互式 bash
+  setup             创建网络隔离环境（需 root，自动 sudo）
+  teardown          清理网络隔离环境
+  claude cmd ...    直接在沙箱内执行命令
+
+选项:
+  -h, --help         显示此帮助信息
+
+使用流程:
+  ./claude-proxy setup                    # 一次性创建网络隔离环境
+  ./claude-proxy                          # 进入沙箱
+  ./claude-proxy claude                   # 直接启动 Claude
+  ./claude-proxy teardown                 # 不需要时清理
+
+沙箱内:
+  exit / Ctrl+D    退出沙箱
+  claude           启动 Claude Code
+
+原理:
+  用 ip netns 创建独立网络命名空间，通过 veth pair 连接宿主机，
+  iptables 白名单确保所有流量只能走 Clash 代理端口。
+
+环境变量:
+  PROXY_HOST        代理地址（默认 127.0.0.1）
+  PROXY_PORT        代理端口（默认 7897）
+EOF
+        exit 0
+        ;;
+
+
     setup)
         # shift = 去掉 $1（setup 这个参数），剩下的 $@ 传递给 do_setup
         shift; do_setup "$@"

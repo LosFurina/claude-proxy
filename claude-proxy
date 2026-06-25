@@ -26,6 +26,51 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 #   Darwin  = macOS
 #   Linux   = Linux
 #   其他     = 不支持（如 Windows 上的 MINGW、FreeBSD 等）
+# ----------------------------------------------------------
+# 帮助信息
+# ----------------------------------------------------------
+show_help() {
+    cat << 'EOF'
+用法: ./claude-proxy [命令|参数]
+
+Claude Code 零泄漏代理沙箱 — 自动检测平台，macOS 走 Docker，Linux 走 network namespace。
+
+命令:
+  （无参数）         进入沙箱交互式 bash
+
+平台子命令（透传给对应平台脚本）:
+  macOS (Docker):
+    build            构建 Docker 镜像
+    stop             停止容器
+    rm               删除容器
+
+  Linux (network namespace):
+    setup            创建网络隔离环境
+    teardown         清理网络隔离环境
+
+选项:
+  -h, --help         显示此帮助信息
+
+示例:
+  ./claude-proxy                  # 进入沙箱
+  ./claude-proxy build            # macOS: 构建镜像
+  ./claude-proxy setup            # Linux: 初始化环境
+
+环境变量:
+  CLAUDE_WORKDIR     macOS: 挂载到容器的项目目录（默认 $PWD）
+  PROXY_HOST         代理地址（macOS 默认 host.docker.internal，Linux 默认 127.0.0.1）
+  PROXY_PORT         代理端口（默认 7897）
+EOF
+    exit 0
+}
+
+# $1 是第一个参数
+case "${1:-}" in
+    -h|--help|help)
+        show_help
+        ;;
+esac
+
 case "$(uname -s)" in
     Darwin)
         # macOS 分支

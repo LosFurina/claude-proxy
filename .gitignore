@@ -1,9 +1,19 @@
-# macOS
+# ============================================================
+# .gitignore
+# ============================================================
+
+# macOS 访达自动生成的隐藏文件，每个目录都可能产生
+# 例：/Users/wayne/Desktop/.DS_Store
 .DS_Store
 
-# Docker
+# Docker 可能会留下的日志文件
+# 用星号通配所有后缀：daemon.log, build.log 等
 *.log
 
-# IDE
+# VS Code 工作区配置（不是项目代码，不该提交）
+# .vscode/settings.json、.vscode/launch.json 等
 .vscode/
+
+# JetBrains IDE 配置
+# .idea/workspace.xml、.idea/misc.xml 等
 .idea/

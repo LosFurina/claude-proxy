@@ -1,19 +1,48 @@
 #!/bin/bash
-# Claude Code Proxy Sandbox
-# 自动检测 OS，macOS 走 Docker，Linux 走 network namespace
+# ============================================================
+# claude-proxy  — 智能入口脚本
+# ============================================================
+# 这个文件是整个项目的入口点。用户直接执行它，它会自动判断当前
+# 操作系统，然后调用对应的子脚本：
+#
+#   macOS  → macos/run.sh        (Docker 容器方案)
+#   Linux  → linux/claude-proxy   (network namespace 方案)
+# ============================================================
 
+# ----------------------------------------------------------
+# 第一步：定位脚本所在目录
+# ----------------------------------------------------------
+# $0              = 脚本自身的路径（可能是相对路径，如 ./claude-proxy）
+# dirname "$0"    = 去掉文件名，只留目录部分
+# cd ... && pwd   = 进入该目录并输出绝对路径
+# $( ... )        = 命令替换，把输出赋给变量
+# 最终 DIR         = /Users/wayne/.../claude-proxy （绝对路径）
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# ----------------------------------------------------------
+# 第二步：检测操作系统
+# ----------------------------------------------------------
+# uname -s 返回内核名称：
+#   Darwin  = macOS
+#   Linux   = Linux
+#   其他     = 不支持（如 Windows 上的 MINGW、FreeBSD 等）
 case "$(uname -s)" in
     Darwin)
+        # macOS 分支
         echo "Platform: macOS (Docker)"
+        # exec  = 用指定程序替换当前进程，不创建子进程
+        # bash   = 用 bash 解释器执行
+        # "$@"   = 把用户传入的所有参数原样传给子脚本
         exec bash "${DIR}/macos/run.sh" "$@"
         ;;
     Linux)
+        # Linux 分支
         echo "Platform: Linux (network namespace)"
         exec bash "${DIR}/linux/claude-proxy" "$@"
         ;;
     *)
+        # 不支持的操作系统
+        # >&2  = 输出到 stderr（标准错误），而不是 stdout
         echo "不支持的平台: $(uname -s)" >&2
         exit 1
         ;;

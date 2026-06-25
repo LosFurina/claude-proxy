@@ -1,86 +1,241 @@
 #!/bin/bash
 # ============================================================
-# Claude Code Proxy Sandbox — Linux 版
-# 用 network namespace + veth pair 实现网络隔离，
-# 文件系统、配置、工具链全部复用宿主机，零 Docker 依赖。
+# claude-proxy — Linux 版（network namespace 方案）
+# ============================================================
+# 不需要 Docker！直接用 Linux 内核的 network namespace 创建
+# 一个隔离的网络世界，然后通过 veth pair 虚拟网线连接到宿主机。
+# 文件系统、配置、所有工具链都复用宿主机的，零冗余。
+#
+# 整体架构：
+#
+#   宿主机                           namespace "claude-proxy"
+#   ┌─────────────────────┐         ┌──────────────────────┐
+#   │                     │         │                      │
+#   │ Clash 127.0.0.1:7897│         │ iptables OUTPUT 白名单 │
+#   │        ↑            │         │        ↓             │
+#   │   PREROUTING DNAT   │         │   路由 default via    │
+#   │        ↑            │         │   10.213.0.1          │
+#   │ veth-cp-h:10.213.0.1│◄═══════►│ veth-cp-n:10.213.0.2 │
+#   │        ↓            │ veth    │        ↓             │
+#   │   POSTROUTING NAT   │ pair    │   进程(claude/curl)    │
+#   └─────────────────────┘         └──────────────────────┘
 #
 # 用法:
-#   ./claude-proxy             进入沙箱 bash
-#   ./claude-proxy claude      直接启动 Claude
-#   ./claude-proxy setup       创建/重建网络隔离环境
+#   ./claude-proxy setup       创建网络隔离环境
+#   ./claude-proxy              进入沙箱 bash
+#   ./claude-proxy claude       直接启动 Claude
 #   ./claude-proxy teardown    清理网络隔离环境
 # ============================================================
+
+# ----------------------------------------------------------
+# set -e — 命令失败立即退出
+# ----------------------------------------------------------
 set -e
 
+# ----------------------------------------------------------
+# 网络拓扑常量
+# ----------------------------------------------------------
+# NS          = network namespace 的名字，在 /var/run/netns/ 下可见
 NS="claude-proxy"
+
+# VETH_HOST   = veth pair 在宿主机端的名字（ip link 看到）
+# VETH_NS     = veth pair 在 namespace 端的名字
+# 命名约定：cp=Claude Proxy, h=Host, n=NameSpace
 VETH_HOST="veth-cp-h"
 VETH_NS="veth-cp-n"
+
+# IP_HOST     = 宿主机端 veth 的 IP（作为 namespace 的网关）
+# IP_NS       = namespace 端 veth 的 IP
+# 用 10.213.0.0/24 网段，避免和常见内网冲突（不选 192.168/172.16/10.0）
 IP_HOST="10.213.0.1"
 IP_NS="10.213.0.2"
-NETMASK="24"
+NETMASK="24"            # /24 = 子网掩码 255.255.255.0 = 256 个地址
 
+# PROXY_HOST  = Clash 监听地址，默认 127.0.0.1
+# PROXY_PORT  = Clash mixed 端口
+# 可以通过环境变量覆盖：PROXY_PORT=1080 ./claude-proxy
 PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
 PROXY_PORT="${PROXY_PORT:-7897}"
 
+# ============================================================
+# require_root — 确保以 root 运行
+# ============================================================
+# 创建 network namespace、操作 iptables、创建 veth pair
+# 都需要 root 权限。如果当前不是 root，用 sudo 重新执行自己
 require_root() {
+    # $EUID = Effective User ID（有效用户 ID）
+    # root 的 EUID 是 0
     if [[ $EUID -ne 0 ]]; then
         echo "需要 root 权限创建 network namespace"
         echo "重新以 sudo 执行..."
+        # exec sudo "$0" "$@" = 用 sudo 重新运行当前脚本，替换当前进程
+        # $0 = 脚本路径，$@ = 所有参数原样传递
         exec sudo "$0" "$@"
     fi
 }
 
 # ============================================================
-# setup — 创建隔离网络环境
+# do_setup — 创建网络隔离环境
 # ============================================================
+# 整个方案最核心的函数。分 6 步：
+#   1. 创建 network namespace
+#   2. 创建 veth pair（虚拟网线）
+#   3. 把 veth 一头塞进 namespace
+#   4. 配置两端 IP 和路由
+#   5. 宿主机配置 NAT + DNAT（让 namespace 能上网）
+#   6. namespace 内配置 iptables 白名单
 do_setup() {
     require_root "$@"
 
-    # 清理旧环境
+    # ----------------------------------------------------------
+    # 第 0 步：清理可能的旧环境
+    # ----------------------------------------------------------
+    # 2>/dev/null = 忽略"旧环境不存在"的错误
     do_teardown 2>/dev/null
 
+    # ----------------------------------------------------------
+    # 第 1 步：创建 network namespace
+    # ----------------------------------------------------------
+    # ip netns add 名字 = 创建新的网络命名空间
+    # 效果：在 /var/run/netns/claude-proxy 创建一个文件
+    #       这个 namespace 内的进程拥有独立的：
+    #       - 网卡列表（初始只有 lo，且 lo 是 DOWN 状态）
+    #       - 路由表
+    #       - iptables 规则
+    #       - 连接追踪表（conntrack）
     echo "[setup] 创建 network namespace: ${NS}"
     ip netns add "${NS}"
 
+    # ----------------------------------------------------------
+    # 第 2 步：创建 veth pair
+    # ----------------------------------------------------------
+    # ip link add A type veth peer name B
+    # = 创建一对虚拟以太网设备，像一根网线的两头
+    #
+    # veth pair 特性：
+    #   - 从 A 发出的包，B 会收到（反之亦然）
+    #   - 创建时两头都在当前 namespace（宿主机）
+    #   - 可以把其中一头搬到别的 namespace
     echo "[setup] 创建 veth pair: ${VETH_HOST} ↔ ${VETH_NS}"
     ip link add "${VETH_HOST}" type veth peer name "${VETH_NS}"
 
+    # ----------------------------------------------------------
+    # 第 3 步：把 veth 一头移到 namespace
+    # ----------------------------------------------------------
+    # ip link set 设备名 netns namespace名
+    # = 把 veth-cp-n 从宿主机搬到 claude-proxy namespace
+    # 搬完之后，宿主机上 ip link 看不到 veth-cp-n 了
+    # 必须在 namespace 内用 ip netns exec claude-proxy ip link 才能看到
     echo "[setup] veth → namespace"
     ip link set "${VETH_NS}" netns "${NS}"
 
+    # ----------------------------------------------------------
+    # 第 4 步：配置两端 IP 并拉起
+    # ----------------------------------------------------------
+    # ---- 宿主机端 ----
+    # ip addr add IP/NETMASK dev 设备名
+    # = 给网卡分配 IP 地址
+    # 10.213.0.1/24 = IP 是 10.213.0.1，子网掩码 255.255.255.0
     echo "[setup] 配置 host 端 (${IP_HOST}/${NETMASK})"
     ip addr add "${IP_HOST}/${NETMASK}" dev "${VETH_HOST}"
+
+    # ip link set 设备名 up = 启用网卡（等于插上网线）
+    # 初始状态是 DOWN，不启用的话不收发数据
     ip link set "${VETH_HOST}" up
 
+    # ---- namespace 端 ----
+    # ip netns exec namespace名 命令 = 在指定 namespace 内执行命令
+    # 这是跨越 namespace 操作的方式
     echo "[setup] 配置 ns 端 (${IP_NS}/${NETMASK})"
     ip netns exec "${NS}" ip addr add "${IP_NS}/${NETMASK}" dev "${VETH_NS}"
     ip netns exec "${NS}" ip link set "${VETH_NS}" up
+
+    # ip link set lo up = 必须显式启动 loopback
+    # 新创建的 namespace 里 lo 是 DOWN 状态
+    # 很多程序依赖 localhost 通信，不启动会出问题
     ip netns exec "${NS}" ip link set lo up
+
+    # ip route add default via 网关IP
+    # = 添加默认路由，所有非本地流量都发给 10.213.0.1（宿主机）
+    # 等于 namespace 说："我不知道怎么去外面的世界，全交给宿主机处理"
     ip netns exec "${NS}" ip route add default via "${IP_HOST}"
 
+    # ----------------------------------------------------------
+    # 第 5 步：宿主机 NAT + DNAT + 转发
+    # ----------------------------------------------------------
+    # 5a. 开启 IP 转发
+    # sysctl -w net.ipv4.ip_forward=1
+    # = 允许宿主机把收到的包转发出去（像路由器一样）
+    # 默认 Linux 不转发非本机的包，开了才能让 namespace 流量出去
     echo "[setup] 宿主机 NAT（让 namespace 能访问宿主机端口）"
-    # 允许转发
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-    # NAT：namespace 出来的流量伪装成宿主机
+
+    # 5b. MASQUERADE — 源地址伪装
+    # iptables -t nat           = 操作 nat 表（网络地址转换表）
+    #   -t 不写默认操作 filter 表
+    #
+    # -C ... || -A ... 模式：
+    #   -C = Check 检查规则是否已存在
+    #        || = 如果不存在（退出码非0）则执行后面的命令
+    #   -A = Append 添加规则（追加到链末尾）
+    # 这样重复执行 setup 不会产生重复规则
+    #
+    # -s 10.213.0.0/24             = 源地址是 10.213.0.*
+    # -j MASQUERADE                = 执行 MASQUERADE（伪装）动作
+    #
+    # MASQUERADE 做了什么？
+    #   namespace 发包：src=10.213.0.2 → dst=互联网某IP
+    #   经过 MASQUERADE 后变为：src=宿主机IP → dst=互联网某IP
+    #   互联网回复时回包到宿主机，内核根据 conntrack 表
+    #   自动把 dst 改回 10.213.0.2，原路返回 namespace
+    #
+    # 效果：外面的世界不知道 10.213.0.2 的存在，以为是宿主机在通信
     iptables -t nat -C POSTROUTING -s "${IP_NS}/${NETMASK}" -j MASQUERADE 2>/dev/null || \
         iptables -t nat -A POSTROUTING -s "${IP_NS}/${NETMASK}" -j MASQUERADE
-    # 允许转发 veth
+
+    # 5c. FORWARD — 允许 veth 进出
+    # FORWARD 链管转发的包（不是发给自己的，也不是自己发出的）
+    # namespace → 宿主机 → 外网 的包会经过 FORWARD 链
+    # -i veth-cp-h   = 从 veth-cp-h 进来的包（即 namespace 发来的）
+    # -o veth-cp-h   = 从 veth-cp-h 出去的包（即回给 namespace 的）
     iptables -C FORWARD -i "${VETH_HOST}" -j ACCEPT 2>/dev/null || \
         iptables -A FORWARD -i "${VETH_HOST}" -j ACCEPT
     iptables -C FORWARD -o "${VETH_HOST}" -j ACCEPT 2>/dev/null || \
         iptables -A FORWARD -o "${VETH_HOST}" -j ACCEPT
 
-    # 关键：让 namespace 能访问宿主机的 127.0.0.1:7897
-    # DNAT: 目标为宿主机 veth IP 且端口 7897 → 重定向到 127.0.0.1:7897
+    # 5d. DNAT — 劫持代理流量
+    # -t nat -A PREROUTING               = 在 nat 表的 PREROUTING 链操作
+    # PREROUTING 在路由决策之前执行，是包到达宿主机后的第一道关口
+    # -i veth-cp-h                        = 从 veth 接口进来的包
+    # -p tcp --dport 7897                 = TCP 协议，目标端口 7897
+    # -j DNAT --to-destination 127.0.0.1:7897 = 目标地址改为 127.0.0.1:7897
+    #
+    # 为什么需要？
+    # Clash 只监听 127.0.0.1:7897（本地 loopback）
+    # namespace 里进程访问的是 10.213.0.1:7897（veth 宿主机端 IP）
+    # 这个 DNAT 规则在包到达宿主机时，把目标地址 10.213.0.1 改成 127.0.0.1
+    # 然后内核路由判断目标是本机（127.0.0.1），送给 Clash
+    #
+    # 没有这条规则 = 包到了宿主机但找不到 Clash，连接被拒
+    echo "[setup] DNAT 劫持: ${VETH_HOST}:${PROXY_PORT} → 127.0.0.1:${PROXY_PORT}"
     iptables -t nat -C PREROUTING -i "${VETH_HOST}" -p tcp --dport "${PROXY_PORT}" -j DNAT --to-destination "127.0.0.1:${PROXY_PORT}" 2>/dev/null || \
         iptables -t nat -A PREROUTING -i "${VETH_HOST}" -p tcp --dport "${PROXY_PORT}" -j DNAT --to-destination "127.0.0.1:${PROXY_PORT}"
 
-    # namespace 内 iptables 白名单
+    # ----------------------------------------------------------
+    # 第 6 步：namespace 内 iptables 白名单
+    # ----------------------------------------------------------
+    # 和 macOS 版完全一样的逻辑，在 namespace 内部封锁网络
+    # 注意这里 DNS 不需要特殊放行——因为 HTTP 代理模式下
+    # 域名解析由代理端（Clash）完成，namespace 内不需要 DNS
     echo "[setup] namespace 内防火墙规则"
     ip netns exec "${NS}" bash -c "
+        # 默认 DROP
         iptables -P OUTPUT DROP
+        # 允许 loopback
         iptables -A OUTPUT -o lo -j ACCEPT
+        # 允许已有连接的回包
         iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        # 唯一出口：宿主机 veth IP 的 7897 端口
         iptables -A OUTPUT -d ${IP_HOST} -p tcp --dport ${PROXY_PORT} -j ACCEPT
     "
 
@@ -88,51 +243,93 @@ do_setup() {
 }
 
 # ============================================================
-# teardown — 清理
+# do_teardown — 清理网络隔离环境
 # ============================================================
+# 反向拆掉 do_setup 创建的所有东西。
+# 每个删除操作都用 2>/dev/null || true 防止"不存在"报错
 do_teardown() {
     require_root "$@"
 
     echo "[teardown] 清理 iptables..."
+    # -D  = Delete，删除一条规则（需要完全匹配 setup 时添加的参数）
+    # -t nat -D PREROUTING  = 删除 nat 表 PREROUTING 链中的 DNS 劫持规则
     iptables -t nat -D PREROUTING -i "${VETH_HOST}" -p tcp --dport "${PROXY_PORT}" -j DNAT --to-destination "127.0.0.1:${PROXY_PORT}" 2>/dev/null || true
+    # 删除 NAT 伪装规则
     iptables -t nat -D POSTROUTING -s "${IP_NS}/${NETMASK}" -j MASQUERADE 2>/dev/null || true
+    # 删除 FORWARD 转发规则
     iptables -D FORWARD -i "${VETH_HOST}" -j ACCEPT 2>/dev/null || true
     iptables -D FORWARD -o "${VETH_HOST}" -j ACCEPT 2>/dev/null || true
 
     echo "[teardown] 删除 veth..."
+    # ip link delete 设备名 = 删除虚拟网卡
+    # 删除 veth pair 的任意一头，另一头自动跟着删除
     ip link delete "${VETH_HOST}" 2>/dev/null || true
 
     echo "[teardown] 删除 namespace..."
+    # ip netns delete 名字 = 删除网络命名空间
+    # 同时销毁里面的所有 iptables 规则和路由表
     ip netns delete "${NS}" 2>/dev/null || true
 
     echo "[teardown] ✅ 完成"
 }
 
 # ============================================================
-# enter — 进入沙箱
+# do_enter — 进入沙箱执行命令
 # ============================================================
 do_enter() {
     require_root "$@"
 
-    # 检查 namespace 是否存在
+    # ----------------------------------------------------------
+    # 前置检查：namespace 必须存在
+    # ----------------------------------------------------------
+    # ip netns list   = 列出所有 network namespace 名字
+    # grep -qw        = -q 静默, -w 完整单词匹配（防止误匹配子串）
     if ! ip netns list | grep -qw "${NS}"; then
         echo "[!] namespace '${NS}' 不存在，先运行 setup"
         echo "    $0 setup"
         exit 1
     fi
 
-    # 代理指向宿主机 veth IP
+    # ----------------------------------------------------------
+    # 设置代理环境变量
+    # ----------------------------------------------------------
+    # 注意：代理地址是宿主机 veth 的 IP（10.213.0.1），不是 127.0.0.1
+    # 为什么？
+    # namespace 内的 127.0.0.1 指向 namespace 自己的 loopback
+    # Clash 在宿主机上监听，必须通过 veth 桥走过去
     export http_proxy="http://${IP_HOST}:${PROXY_PORT}"
     export https_proxy="http://${IP_HOST}:${PROXY_PORT}"
     export HTTP_PROXY="http://${IP_HOST}:${PROXY_PORT}"
     export HTTPS_PROXY="http://${IP_HOST}:${PROXY_PORT}"
 
+    # ----------------------------------------------------------
+    # 默认命令是 bash，也可以传 claude 等
+    # ----------------------------------------------------------
+    # ${*:-bash} = 如果 $* 非空就用它，否则默认 "bash"
     local cmd="${*:-bash}"
+
+    # 验证连通性
     echo "[enter] 进入沙箱，出口 IP: $(ip netns exec "${NS}" curl -s --max-time 5 http://ip.sb 2>/dev/null || echo '检查失败')"
     echo "[enter] 执行: ${cmd}"
     echo ""
 
-    # 用 sudo -u 保留原用户身份运行命令（文件权限、home 目录等）
+    # ----------------------------------------------------------
+    # ip netns exec — 在 namespace 内执行命令
+    # ----------------------------------------------------------
+    # ip netns exec namespace名 命令
+    # = 让"命令"运行在指定 namespace 的网络栈里
+    # 命令看到的网卡、路由、iptables 都是 namespace 的
+    # 但文件系统、进程列表、用户权限等仍是宿主机的
+    #
+    # sudo -u "#${SUDO_UID:-$(id -u)}" 的含义：
+    #   整个脚本是 sudo 运行的（root 身份）
+    #   但用户希望 Claude 以自己身份运行（文件权限、home 目录等）
+    #   $SUDO_UID = sudo 之前用户的 UID
+    #   ${SUDO_UID:-$(id -u)} = 如果没有通过 sudo（已经是 root 登陆的）
+    #                            就用当前 UID
+    #   "#" + UID  = 强制数字 UID 而不是用户名
+    #
+    # 传环境变量用 变量=值 前缀形式
     ip netns exec "${NS}" sudo -u "#${SUDO_UID:-$(id -u)}" \
         http_proxy="${http_proxy}" \
         https_proxy="${https_proxy}" \
@@ -142,16 +339,19 @@ do_enter() {
 }
 
 # ============================================================
-# main
+# main — 命令分发
 # ============================================================
+# ${1:-enter} = 没传参数时默认 "enter"
 case "${1:-enter}" in
     setup)
+        # shift = 去掉 $1（setup 这个参数），剩下的 $@ 传递给 do_setup
         shift; do_setup "$@"
         ;;
     teardown|clean)
         shift; do_teardown "$@"
         ;;
     *)
+        # 所有其他情况都当作"进入沙箱"
         do_enter "$@"
         ;;
 esac
